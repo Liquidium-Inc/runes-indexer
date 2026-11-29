@@ -131,7 +131,17 @@ impl Drop for Attempt {
   fn drop(&mut self) {
     if !self.finished {
       // ic0.time is available in the cleanup callback.
-      SCHEDULER.with_borrow_mut(|s| s.release(ic_cdk::api::time()));
+      let now = ic_cdk::api::time();
+      let retry_in = SCHEDULER.with_borrow_mut(|s| {
+        s.release(now);
+        s.retry_in(now)
+      });
+      // The trap rolled back the attempt's own log entries, so this is its only record in /logs.
+      log!(
+        CRITICAL,
+        "index attempt trapped (retrying in {}s)",
+        retry_in.as_secs()
+      );
     }
   }
 }
@@ -533,7 +543,8 @@ mod tests {
   };
   use std::future::Future;
   use std::pin::pin;
-  use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+  use std::sync::Arc;
+  use std::task::{Context, Poll, Wake, Waker};
 
   const NETWORK: BitcoinNetwork = BitcoinNetwork::Mainnet;
   const HEIGHT: u32 = 840_010;
@@ -543,17 +554,14 @@ mod tests {
   };
   const ETCHED: Rune = Rune(1_000_000_000_000_000_000);
 
-  /// The lookups below never wait, so polling once is enough.
-  fn block_on<F: Future>(future: F) -> F::Output {
-    fn raw() -> RawWaker {
-      fn clone(_: *const ()) -> RawWaker {
-        raw()
-      }
-      fn noop(_: *const ()) {}
-      static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-      RawWaker::new(std::ptr::null(), &VTABLE)
+  /// Polls `future` once. The lookups below never wait, so that's enough.
+  fn poll_once<F: Future>(future: F) -> F::Output {
+    // `Waker::noop` needs Rust 1.85; this repo is pinned to 1.83.
+    struct Noop;
+    impl Wake for Noop {
+      fn wake(self: Arc<Self>) {}
     }
-    let waker = unsafe { Waker::from_raw(raw()) };
+    let waker = Waker::from(Arc::new(Noop));
     match pin!(future).poll(&mut Context::from_waker(&waker)) {
       Poll::Ready(output) => output,
       Poll::Pending => panic!("lookup future did not complete"),
@@ -710,7 +718,7 @@ mod tests {
     };
 
     // First attempt: the etching's RPC lookup fails.
-    let error = block_on(prefetch_commitments(&FailingRpc, NETWORK, HEIGHT, &block));
+    let error = poll_once(prefetch_commitments(&FailingRpc, NETWORK, HEIGHT, &block));
     assert!(error.is_err());
     assert_eq!(
       mints(),
@@ -726,7 +734,8 @@ mod tests {
     assert_eq!(crate::index::mem_latest_block_height(), None);
 
     // Retry of the same height succeeds.
-    let commitments = block_on(prefetch_commitments(&WorkingRpc, NETWORK, HEIGHT, &block)).unwrap();
+    let commitments =
+      poll_once(prefetch_commitments(&WorkingRpc, NETWORK, HEIGHT, &block)).unwrap();
     assert_eq!(commitments, HashMap::from([(1, true)]));
     index_block(NETWORK, HEIGHT, &block, commitments).unwrap();
 
@@ -745,7 +754,8 @@ mod tests {
     let block = reporter_block(holder);
 
     // No RPC call is made, so the failing lookup is never reached.
-    let commitments = block_on(prefetch_commitments(&FailingRpc, NETWORK, HEIGHT, &block)).unwrap();
+    let commitments =
+      poll_once(prefetch_commitments(&FailingRpc, NETWORK, HEIGHT, &block)).unwrap();
     assert!(commitments.is_empty());
   }
 
@@ -840,7 +850,7 @@ mod tests {
       }
     }
 
-    let commitments = block_on(prefetch_commitments(&OnlyFirst, NETWORK, HEIGHT, &block)).unwrap();
+    let commitments = poll_once(prefetch_commitments(&OnlyFirst, NETWORK, HEIGHT, &block)).unwrap();
     assert_eq!(commitments, HashMap::from([(1, true)]));
     index_block(NETWORK, HEIGHT, &block, commitments).unwrap();
     assert_eq!(
