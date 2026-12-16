@@ -53,6 +53,51 @@ pub(crate) async fn get_block_headers(
   res
 }
 
+pub async fn get_block_header(
+  network: BitcoinNetwork,
+  height: u32,
+) -> crate::Result<Option<Header>> {
+  // We're using direct HTTPS outcalls to Bitcoin node to fetch block headers for regtest
+  if network == BitcoinNetwork::Regtest {
+    let Ok(hash) = crate::rpc::get_block_hash(height).await else {
+      return Ok(None);
+    };
+    let header = crate::rpc::get_block_header_raw(&hash).await?;
+    if header.block_hash() != hash {
+      return Err(anyhow!(
+        "wrong regtest block header hash at height {}: expected {}, got {}",
+        height,
+        hash,
+        header.block_hash()
+      ));
+    }
+    return Ok(Some(header));
+  }
+
+  match get_block_headers(network, height, Some(height)).await {
+    Ok(response) => {
+      if response.0.block_headers.len() != 1 {
+        return Err(anyhow!(
+          "expected 1 header at height {}, got {}",
+          height,
+          response.0.block_headers.len()
+        ));
+      }
+      let header_bytes = &response.0.block_headers[0];
+      let header = bitcoin::consensus::deserialize::<Header>(header_bytes)
+        .map_err(|_| anyhow!("failed to decode block header at height: {}", height))?;
+
+      Ok(Some(header))
+    }
+    Err(err)
+      if err.0 == RejectionCode::CanisterReject && err.1.contains("StartHeightDoesNotExist") =>
+    {
+      Ok(None)
+    }
+    Err(err) => Err(anyhow!("failed to bitcoin_get_block_headers: {:?}", err)),
+  }
+}
+
 pub async fn get_block_hash(
   network: BitcoinNetwork,
   height: u32,
@@ -65,25 +110,9 @@ pub async fn get_block_hash(
     };
   }
 
-  match get_block_headers(network, height, Some(height)).await {
-    Ok(response) => {
-      let header_bytes = response
-        .0
-        .block_headers
-        .first()
-        .ok_or_else(|| anyhow!("failed to get header at height: {}", height))?;
-
-      let header =
-        <Header as bitcoin::consensus::Decodable>::consensus_decode(&mut header_bytes.as_slice())
-          .map_err(|_| anyhow!("failed to decode block hash at height: {}", height))?;
-
-      Ok(Some(header.block_hash()))
-    }
-    Err(err)
-      if err.0 == RejectionCode::CanisterReject && err.1.contains("StartHeightDoesNotExist") =>
-    {
-      Ok(None)
-    }
-    Err(err) => Err(anyhow!("failed to bitcoin_get_block_headers: {:?}", err)),
-  }
+  Ok(
+    get_block_header(network, height)
+      .await?
+      .map(|header| header.block_hash()),
+  )
 }

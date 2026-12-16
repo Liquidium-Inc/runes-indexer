@@ -141,12 +141,12 @@ pub fn mem_latest_block_height() -> Option<u32> {
   HEIGHT_TO_BLOCK_HEADER.with(|m| m.borrow().iter().rev().next().map(|(height, _)| height))
 }
 
+pub fn mem_block_header(height: u32) -> Option<Header> {
+  HEIGHT_TO_BLOCK_HEADER.with(|m| m.borrow().get(&height).map(Header::load))
+}
+
 pub fn mem_block_hash(height: u32) -> Option<BlockHash> {
-  HEIGHT_TO_BLOCK_HEADER.with(|m| {
-    m.borrow()
-      .get(&height)
-      .map(|header_value| Header::load(header_value).block_hash())
-  })
+  mem_block_header(height).map(|header| header.block_hash())
 }
 
 pub fn mem_insert_block_header(height: u32, header_value: HeaderValue) {
