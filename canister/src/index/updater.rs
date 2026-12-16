@@ -45,6 +45,9 @@ thread_local! {
   static SCHEDULER: RefCell<Scheduler> = RefCell::new(Scheduler::default());
   /// Bumped by every `start`, so an attempt from before a restart can't halt the new loop.
   static LOOP_GENERATION: Cell<u64> = const { Cell::new(0) };
+  /// Resumable commitment-prefetch cache for the block currently being indexed, keyed by
+  /// `(height, block_hash)`. Cleared once the block is indexed, on reorg, or on hash change.
+  static PREFETCH_PROGRESS: RefCell<Option<PrefetchProgress>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn retry_delay(consecutive_failures: u32) -> Duration {
@@ -287,6 +290,7 @@ async fn index_next_block(network: BitcoinNetwork) -> Result<Step> {
   {
     Ok(()) => {}
     Err(reorg::Error::Recoverable { height, depth }) => {
+      PREFETCH_PROGRESS.with(|p| *p.borrow_mut() = None);
       Reorg::handle_reorg(height, depth);
       return Ok(Step::Done);
     }
@@ -296,6 +300,7 @@ async fn index_next_block(network: BitcoinNetwork) -> Result<Step> {
       ));
     }
     Err(reorg::Error::Unrecoverable) => {
+      PREFETCH_PROGRESS.with(|p| *p.borrow_mut() = None);
       return Ok(Step::Halt(format!(
         "unrecoverable reorg detected at height {height}"
       )));
@@ -303,17 +308,55 @@ async fn index_next_block(network: BitcoinNetwork) -> Result<Step> {
   }
 
   // All RPC calls the block needs happen here, before any state changes.
-  let commit_lookup = AuthenticatedCommitLookup::new(
+  // Progress is persisted in memory by `(height, block_hash)` so a valid block with many
+  // commitment lookups resumes across ticks instead of stalling or re-fetching work.
+  let mut progress = PREFETCH_PROGRESS.with(|p| {
+    p.borrow_mut()
+      .take()
+      .filter(|existing| existing.height == height && existing.block_hash == block_hash)
+      .unwrap_or_else(|| PrefetchProgress::new(height, block_hash))
+  });
+  let commit_lookup = AuthenticatedCommitLookup::with_cache(
     RpcCommitProofSource {
       network,
       current_height: height,
       current_header: block.header,
     },
     height,
+    std::mem::take(&mut progress.proof_cache),
   );
-  let commitments = prefetch_commitments(&commit_lookup, network, height, &block)
-    .await
-    .map_err(|e| anyhow!("failed to index_block at height {height}: {e:?}"))?;
+  let prefetch_result = prefetch_commitments_step(
+    &commit_lookup,
+    network,
+    height,
+    &block,
+    &mut progress.outpoints,
+    MAX_COMMITMENT_LOOKUPS_PER_ATTEMPT,
+  )
+  .await;
+  progress.proof_cache = commit_lookup.into_cache();
+
+  let commitments = match prefetch_result {
+    Ok(PrefetchOutcome::Complete(commitments)) => commitments,
+    Ok(PrefetchOutcome::InProgress {
+      lookups_this_attempt,
+    }) => {
+      let cached = progress.outpoints.len();
+      PREFETCH_PROGRESS.with(|p| *p.borrow_mut() = Some(progress));
+      log!(
+        INFO,
+        "prefetched {} commitment lookups for block {} ({} cached); resuming next tick",
+        lookups_this_attempt,
+        height,
+        cached
+      );
+      return Ok(Step::Done);
+    }
+    Err(e) => {
+      PREFETCH_PROGRESS.with(|p| *p.borrow_mut() = Some(progress));
+      return Err(anyhow!("failed to index_block at height {height}: {e:?}"));
+    }
+  };
 
   // From here to the end of index_block there is no await, so the IC commits the whole
   // block together with its header, or none of it if anything traps.
@@ -346,13 +389,17 @@ fn bitcoin_network(network: BitcoinNetwork) -> bitcoin::Network {
   }
 }
 
-/// Upper bound on unique prior-output commitment lookups per block.
-/// Well above the historic Runes launch peak (689 etchings in block 840,000) while
-/// bounding per-block HTTPS outcall and cycle exposure.
-const MAX_COMMITMENT_LOOKUPS_PER_BLOCK: usize = 2_048;
+/// Maximum uncached commitment lookups per indexing tick. When reached on a large valid
+/// block, verified progress is retained in `PREFETCH_PROGRESS` and resumed on the next tick.
+const MAX_COMMITMENT_LOOKUPS_PER_ATTEMPT: usize = 128;
 
 /// Looks up the output an etching's commit input spends.
 pub(crate) trait CommitLookup {
+  /// Whether `outpoint` can be answered from in-memory cache with zero network calls.
+  fn has_cached(&self, _outpoint: OutPoint) -> bool {
+    false
+  }
+
   /// `None` if the output is not P2TR, otherwise the height of the block that confirmed it.
   async fn taproot_output_height(&self, outpoint: OutPoint) -> Result<Option<u32>>;
 }
@@ -408,35 +455,112 @@ impl CommitProofSource for RpcCommitProofSource {
 
 #[derive(Clone)]
 struct VerifiedCommitTx {
-  tx: Transaction,
+  output_count: usize,
+  p2tr_vouts: HashSet<u32>,
+  base_size_is_64: bool,
   block_hash: Option<BlockHash>,
   verified_height: Option<u32>,
 }
 
-/// Verifies every commitment prevout against raw transaction bytes, an IC-anchored
-/// canonical block header, and a Merkle inclusion proof. Caches verified transactions
-/// by txid for the duration of a block.
-pub(crate) struct AuthenticatedCommitLookup<S> {
-  source: S,
-  current_height: u32,
-  tx_cache: RefCell<HashMap<Txid, VerifiedCommitTx>>,
+impl VerifiedCommitTx {
+  fn from_tx(tx: &Transaction, block_hash: Option<BlockHash>) -> Self {
+    let p2tr_vouts = tx
+      .output
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, output)| {
+        output
+          .script_pubkey
+          .is_p2tr()
+          .then(|| u32::try_from(idx).ok())
+          .flatten()
+      })
+      .collect();
+    Self {
+      output_count: tx.output.len(),
+      p2tr_vouts,
+      base_size_is_64: tx.base_size() == 64,
+      block_hash,
+      verified_height: None,
+    }
+  }
+
+  fn is_p2tr(&self, vout: u32) -> Option<bool> {
+    (vout.into_usize() < self.output_count).then(|| self.p2tr_vouts.contains(&vout))
+  }
 }
 
-impl<S> AuthenticatedCommitLookup<S> {
-  pub(crate) fn new(source: S, current_height: u32) -> Self {
+#[derive(Default)]
+pub(crate) struct CommitProofCache {
+  txs: HashMap<Txid, VerifiedCommitTx>,
+  claimed_heights: HashMap<BlockHash, u32>,
+  canonical_headers: HashMap<u32, Header>,
+}
+
+struct PrefetchProgress {
+  height: u32,
+  block_hash: BlockHash,
+  outpoints: HashMap<OutPoint, Option<u32>>,
+  proof_cache: CommitProofCache,
+}
+
+impl PrefetchProgress {
+  fn new(height: u32, block_hash: BlockHash) -> Self {
     Self {
-      source,
-      current_height,
-      tx_cache: RefCell::new(HashMap::new()),
+      height,
+      block_hash,
+      outpoints: HashMap::new(),
+      proof_cache: CommitProofCache::default(),
     }
   }
 }
 
+/// Verifies every commitment prevout against raw transaction bytes, an IC-anchored
+/// canonical block header, and a Merkle inclusion proof. Caches verified transactions,
+/// block heights, and canonical headers across lookups for the block.
+pub(crate) struct AuthenticatedCommitLookup<S> {
+  source: S,
+  current_height: u32,
+  cache: RefCell<CommitProofCache>,
+}
+
+impl<S> AuthenticatedCommitLookup<S> {
+  #[cfg(test)]
+  pub(crate) fn new(source: S, current_height: u32) -> Self {
+    Self::with_cache(source, current_height, CommitProofCache::default())
+  }
+
+  pub(crate) fn with_cache(source: S, current_height: u32, cache: CommitProofCache) -> Self {
+    Self {
+      source,
+      current_height,
+      cache: RefCell::new(cache),
+    }
+  }
+
+  pub(crate) fn into_cache(self) -> CommitProofCache {
+    self.cache.into_inner()
+  }
+}
+
 impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
+  fn has_cached(&self, outpoint: OutPoint) -> bool {
+    self
+      .cache
+      .borrow()
+      .txs
+      .get(&outpoint.txid)
+      .is_some_and(|entry| match entry.is_p2tr(outpoint.vout) {
+        Some(false) => true,
+        Some(true) => entry.verified_height.is_some(),
+        None => false,
+      })
+  }
+
   async fn taproot_output_height(&self, outpoint: OutPoint) -> Result<Option<u32>> {
     let mut entry = {
-      let cache = self.tx_cache.borrow();
-      cache.get(&outpoint.txid).cloned()
+      let cache = self.cache.borrow();
+      cache.txs.get(&outpoint.txid).cloned()
     };
 
     if entry.is_none() {
@@ -456,40 +580,37 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
           outpoint.txid
         ));
       }
-      // Reject 64-byte non-witness transactions to preclude Merkle leaf/node confusion (CVE-2017-12842).
-      if tx.base_size() == 64 {
-        return Err(anyhow!(
-          "rejecting 64-byte base-size commit transaction {}",
-          outpoint.txid
-        ));
-      }
-      let new_entry = VerifiedCommitTx {
-        tx,
-        block_hash,
-        verified_height: None,
-      };
+      let new_entry = VerifiedCommitTx::from_tx(&tx, block_hash);
       self
-        .tx_cache
+        .cache
         .borrow_mut()
+        .txs
         .insert(outpoint.txid, new_entry.clone());
       entry = Some(new_entry);
     }
 
     let entry = entry.unwrap();
-    let output = entry
-      .tx
-      .output
-      .get(outpoint.vout.into_usize())
-      .ok_or_else(|| {
-        anyhow!(
-          "Transaction {} has no output {}",
-          outpoint.txid,
-          outpoint.vout
-        )
-      })?;
+    let is_p2tr = entry.is_p2tr(outpoint.vout).ok_or_else(|| {
+      anyhow!(
+        "Transaction {} has no output {}",
+        outpoint.txid,
+        outpoint.vout
+      )
+    })?;
 
-    if !output.script_pubkey.is_p2tr() {
+    if !is_p2tr {
       return Ok(None);
+    }
+
+    // Reject 64-byte non-witness transactions before Merkle proof verification to preclude
+    // leaf/internal-node confusion (CVE-2017-12842). Checked after `is_p2tr()` because a
+    // consensus-valid 64-byte transaction can have a non-P2TR output, whereas any P2TR
+    // output (34-byte scriptPubKey) forces base_size > 64.
+    if entry.base_size_is_64 {
+      return Err(anyhow!(
+        "rejecting 64-byte base-size P2TR commit transaction {}",
+        outpoint.txid
+      ));
     }
 
     if let Some(verified_height) = entry.verified_height {
@@ -501,7 +622,18 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
       anyhow!("Transaction {} has no block hash", outpoint.txid)
     })?;
 
-    let claimed_height = self.source.claimed_block_height(block_hash).await?;
+    let cached_height = {
+      self
+        .cache
+        .borrow()
+        .claimed_heights
+        .get(&block_hash)
+        .copied()
+    };
+    let claimed_height = match cached_height {
+      Some(h) => h,
+      None => self.source.claimed_block_height(block_hash).await?,
+    };
     if claimed_height > self.current_height {
       return Err(anyhow!(
         "commit transaction {} claimed height {} is above block {}",
@@ -511,17 +643,28 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
       ));
     }
 
-    let canonical_header = self
-      .source
-      .canonical_block_header(claimed_height)
-      .await?
-      .ok_or_else(|| {
-        anyhow!(
-          "canonical block header not found at height {} for commit tx {}",
-          claimed_height,
-          outpoint.txid
-        )
-      })?;
+    let cached_header = {
+      self
+        .cache
+        .borrow()
+        .canonical_headers
+        .get(&claimed_height)
+        .copied()
+    };
+    let canonical_header = match cached_header {
+      Some(h) => h,
+      None => self
+        .source
+        .canonical_block_header(claimed_height)
+        .await?
+        .ok_or_else(|| {
+          anyhow!(
+            "canonical block header not found at height {} for commit tx {}",
+            claimed_height,
+            outpoint.txid
+          )
+        })?,
+    };
 
     if canonical_header.block_hash() != block_hash {
       return Err(anyhow!(
@@ -531,6 +674,15 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
         canonical_header.block_hash(),
         claimed_height
       ));
+    }
+
+    // Cache height and canonical header only after verifying they match `block_hash`.
+    {
+      let mut cache = self.cache.borrow_mut();
+      cache.claimed_heights.insert(block_hash, claimed_height);
+      cache
+        .canonical_headers
+        .insert(claimed_height, canonical_header);
     }
 
     let merkle_block = self
@@ -567,7 +719,7 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
       ));
     }
 
-    if let Some(cached) = self.tx_cache.borrow_mut().get_mut(&outpoint.txid) {
+    if let Some(cached) = self.cache.borrow_mut().txs.get_mut(&outpoint.txid) {
       cached.verified_height = Some(claimed_height);
     }
 
@@ -575,38 +727,54 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
   }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrefetchOutcome {
+  Complete(HashMap<u32, bool>),
+  InProgress { lookups_this_attempt: usize },
+}
+
 /// Runs, for every etching in the block that could need it, the commitment check that
 /// needs RPC calls. Reads state but never writes it. Keyed by transaction index.
+#[cfg(test)]
 pub(crate) async fn prefetch_commitments(
   lookup: &impl CommitLookup,
   network: BitcoinNetwork,
   height: u32,
   block: &BlockData,
 ) -> Result<HashMap<u32, bool>> {
-  prefetch_commitments_with_limit(
+  let mut outpoints = HashMap::new();
+  match prefetch_commitments_step(
     lookup,
     network,
     height,
     block,
-    MAX_COMMITMENT_LOOKUPS_PER_BLOCK,
+    &mut outpoints,
+    MAX_COMMITMENT_LOOKUPS_PER_ATTEMPT,
   )
-  .await
+  .await?
+  {
+    PrefetchOutcome::Complete(commitments) => Ok(commitments),
+    PrefetchOutcome::InProgress { .. } => Err(anyhow!(
+      "commitment prefetch did not complete in a single attempt at height {}",
+      height
+    )),
+  }
 }
 
-async fn prefetch_commitments_with_limit(
+pub(crate) async fn prefetch_commitments_step(
   lookup: &impl CommitLookup,
   network: BitcoinNetwork,
   height: u32,
   block: &BlockData,
+  outpoint_cache: &mut HashMap<OutPoint, Option<u32>>,
   max_lookups: usize,
-) -> Result<HashMap<u32, bool>> {
+) -> Result<PrefetchOutcome> {
   let minimum = Rune::minimum_at_height(bitcoin_network(network), Height(height));
   let mut commitments = HashMap::new();
   // Runes this block will etch. `etched` skips a later etching of the same name because
   // the rune exists by then, so its commitment is never needed.
   let mut etched_in_block = HashSet::new();
   let block_txids: HashSet<Txid> = block.txdata.iter().map(|(_, txid)| *txid).collect();
-  let mut outpoint_cache: HashMap<OutPoint, Option<u32>> = HashMap::new();
   let mut lookups_performed: usize = 0;
 
   for (tx_index, (tx, _)) in block.txdata.iter().enumerate() {
@@ -630,24 +798,38 @@ async fn prefetch_commitments_with_limit(
       continue;
     }
 
-    let commits = tx_commits_to_rune(
+    match tx_commits_to_rune(
       lookup,
       height,
       tx,
       rune,
       &block_txids,
-      &mut outpoint_cache,
+      outpoint_cache,
       &mut lookups_performed,
       max_lookups,
     )
-    .await?;
-    if commits {
-      etched_in_block.insert(rune.0);
+    .await?
+    {
+      TxCommitCheck::Resolved(commits) => {
+        if commits {
+          etched_in_block.insert(rune.0);
+        }
+        commitments.insert(u32::try_from(tx_index).unwrap(), commits);
+      }
+      TxCommitCheck::BudgetReached => {
+        return Ok(PrefetchOutcome::InProgress {
+          lookups_this_attempt: lookups_performed,
+        });
+      }
     }
-    commitments.insert(u32::try_from(tx_index).unwrap(), commits);
   }
 
-  Ok(commitments)
+  Ok(PrefetchOutcome::Complete(commitments))
+}
+
+enum TxCommitCheck {
+  Resolved(bool),
+  BudgetReached,
 }
 
 fn tapscript_contains_commitment(tapscript: &bitcoin::Script, commitment: &[u8]) -> bool {
@@ -677,7 +859,7 @@ async fn tx_commits_to_rune(
   outpoint_cache: &mut HashMap<OutPoint, Option<u32>>,
   lookups_performed: &mut usize,
   max_lookups: usize,
-) -> Result<bool> {
+) -> Result<TxCommitCheck> {
   const _: () = assert!(Runestone::COMMIT_CONFIRMATIONS > 1);
   let commitment = rune.commitment();
 
@@ -701,14 +883,13 @@ async fn tx_commits_to_rune(
     let commit_tx_height = if let Some(cached) = outpoint_cache.get(&input.previous_output) {
       *cached
     } else {
-      if *lookups_performed >= max_lookups {
-        return Err(anyhow!(
-          "commitment lookup budget exceeded at height {} (limit {})",
-          height,
-          max_lookups
-        ));
+      let needs_network = !lookup.has_cached(input.previous_output);
+      if needs_network {
+        if *lookups_performed >= max_lookups {
+          return Ok(TxCommitCheck::BudgetReached);
+        }
+        *lookups_performed += 1;
       }
-      *lookups_performed += 1;
       let fetched = lookup.taproot_output_height(input.previous_output).await?;
       outpoint_cache.insert(input.previous_output, fetched);
       fetched
@@ -724,11 +905,11 @@ async fn tx_commits_to_rune(
       + 1;
 
     if confirmations >= Runestone::COMMIT_CONFIRMATIONS as u32 {
-      return Ok(true);
+      return Ok(TxCommitCheck::Resolved(true));
     }
   }
 
-  Ok(false)
+  Ok(TxCommitCheck::Resolved(false))
 }
 
 /// Applies one block. Synchronous on purpose: with no await inside, a trap anywhere in it
@@ -1185,6 +1366,7 @@ mod tests {
     canonical_headers: HashMap<u32, Header>,
     proofs: HashMap<(Txid, BlockHash), bitcoin::MerkleBlock>,
     raw_tx_calls: Cell<usize>,
+    claimed_height_calls: Cell<usize>,
     header_calls: Cell<usize>,
     proof_calls: Cell<usize>,
   }
@@ -1197,6 +1379,7 @@ mod tests {
         canonical_headers: HashMap::new(),
         proofs: HashMap::new(),
         raw_tx_calls: Cell::new(0),
+        claimed_height_calls: Cell::new(0),
         header_calls: Cell::new(0),
         proof_calls: Cell::new(0),
       }
@@ -1225,6 +1408,9 @@ mod tests {
     }
 
     async fn claimed_block_height(&self, block_hash: BlockHash) -> Result<u32> {
+      self
+        .claimed_height_calls
+        .set(self.claimed_height_calls.get() + 1);
       self
         .claimed_heights
         .get(&block_hash)
@@ -1294,10 +1480,7 @@ mod tests {
       vout: 0,
     }))
     .unwrap_err();
-    assert!(
-      err.to_string().contains("for requested txid"),
-      "{err}"
-    );
+    assert!(err.to_string().contains("for requested txid"), "{err}");
 
     // Case 2: Raw tx matches txid, but output is P2WPKH (not P2TR) -> returns Ok(None).
     let mut non_p2tr_source = MockProofSource::new();
@@ -1459,7 +1642,72 @@ mod tests {
   }
 
   #[test]
-  fn prefetch_enforces_per_block_commitment_lookup_budget() {
+  fn authenticated_lookup_allows_64_byte_non_p2tr_parent_transaction() {
+    // Consensus-valid 64-byte base-size tx: 4-byte version + 1 vin + 41-byte input + 1 vout
+    // + 13-byte output (8 value + 1 len + 4-byte unassigned witness program OP_1 PUSH2 0x0000)
+    // + 4-byte locktime = 64 bytes.
+    let unassigned_witness_program = ScriptBuf::from_bytes(vec![0x51, 0x02, 0x00, 0x00]);
+    assert!(!unassigned_witness_program.is_p2tr());
+    let tx_64 = commit_tx(77, vec![unassigned_witness_program]);
+    assert_eq!(tx_64.base_size(), 64);
+    let txid = tx_64.compute_txid();
+    let block = block_containing(vec![tx_64.clone()], 77);
+
+    let mut source = MockProofSource::new();
+    source.insert_genuine(HEIGHT - 10, &block, &tx_64);
+    let lookup = AuthenticatedCommitLookup::new(source, HEIGHT);
+
+    let res = poll_once(lookup.taproot_output_height(OutPoint { txid, vout: 0 })).unwrap();
+    assert_eq!(res, None);
+    assert_eq!(lookup.source.proof_calls.get(), 0);
+  }
+
+  #[test]
+  fn authenticated_lookup_caches_height_and_canonical_header_within_block() {
+    let tx_a = commit_tx(81, vec![p2tr_script()]);
+    let tx_b = commit_tx(82, vec![p2tr_script()]);
+    let txid_a = tx_a.compute_txid();
+    let txid_b = tx_b.compute_txid();
+    let block = block_containing(vec![tx_a.clone(), tx_b.clone()], 81);
+    let commit_height = HEIGHT - 20;
+
+    let mut source = MockProofSource::new();
+    source.insert_genuine(commit_height, &block, &tx_a);
+    source.insert_genuine(commit_height, &block, &tx_b);
+    let lookup = AuthenticatedCommitLookup::new(source, HEIGHT);
+
+    assert_eq!(
+      poll_once(lookup.taproot_output_height(OutPoint {
+        txid: txid_a,
+        vout: 0,
+      }))
+      .unwrap(),
+      Some(commit_height)
+    );
+    assert_eq!(
+      poll_once(lookup.taproot_output_height(OutPoint {
+        txid: txid_b,
+        vout: 0,
+      }))
+      .unwrap(),
+      Some(commit_height)
+    );
+    assert_eq!(lookup.source.raw_tx_calls.get(), 2);
+    assert_eq!(lookup.source.proof_calls.get(), 2);
+    assert_eq!(
+      lookup.source.claimed_height_calls.get(),
+      1,
+      "claimed height must be cached per block hash"
+    );
+    assert_eq!(
+      lookup.source.header_calls.get(),
+      1,
+      "canonical header must be cached per height"
+    );
+  }
+
+  #[test]
+  fn prefetch_resumes_across_attempts_when_per_attempt_budget_is_reached() {
     let commit = ETCHED.commitment();
     let push = <&bitcoin::script::PushBytes>::try_from(commit.as_slice()).unwrap();
     let tapscript = Builder::new()
@@ -1497,16 +1745,117 @@ mod tests {
       result: Some(HEIGHT - 1),
       calls: Cell::new(0),
     };
-    let err = poll_once(prefetch_commitments_with_limit(
-      &immature, NETWORK, HEIGHT, &block, 2,
+    let mut outpoints = HashMap::new();
+
+    // First attempt stops at per-attempt budget (2) without failing the block.
+    let step1 = poll_once(prefetch_commitments_step(
+      &immature,
+      NETWORK,
+      HEIGHT,
+      &block,
+      &mut outpoints,
+      2,
     ))
-    .unwrap_err();
-    assert_eq!(immature.calls.get(), 2);
-    assert!(
-      err
-        .to_string()
-        .contains("commitment lookup budget exceeded"),
-      "{err}"
+    .unwrap();
+    assert_eq!(
+      step1,
+      PrefetchOutcome::InProgress {
+        lookups_this_attempt: 2,
+      }
     );
+    assert_eq!(immature.calls.get(), 2);
+    assert_eq!(outpoints.len(), 2);
+
+    // Second attempt reuses cached outpoints and resolves only the 3rd input.
+    let step2 = poll_once(prefetch_commitments_step(
+      &immature,
+      NETWORK,
+      HEIGHT,
+      &block,
+      &mut outpoints,
+      2,
+    ))
+    .unwrap();
+    assert_eq!(
+      step2,
+      PrefetchOutcome::Complete(HashMap::from([(0, false)]))
+    );
+    assert_eq!(immature.calls.get(), 3);
+  }
+
+  #[test]
+  fn prefetch_does_not_charge_budget_for_multiple_outputs_of_cached_parent_tx() {
+    let parent = commit_tx(90, vec![p2tr_script(), p2tr_script(), p2tr_script()]);
+    let parent_txid = parent.compute_txid();
+    let parent_block = block_containing(vec![parent.clone()], 90);
+    let mut source = MockProofSource::new();
+    source.insert_genuine(HEIGHT - 1, &parent_block, &parent);
+    let lookup = AuthenticatedCommitLookup::new(source, HEIGHT);
+
+    let commit = ETCHED.commitment();
+    let push = <&bitcoin::script::PushBytes>::try_from(commit.as_slice()).unwrap();
+    let tapscript = Builder::new()
+      .push_slice(push)
+      .push_opcode(opcodes::all::OP_DROP)
+      .into_script();
+    let witness = Witness::from_slice(&[tapscript.as_bytes(), &[0xc0; 33]]);
+    let etch = tx(
+      vec![
+        input(
+          OutPoint {
+            txid: parent_txid,
+            vout: 0,
+          },
+          witness.clone(),
+        ),
+        input(
+          OutPoint {
+            txid: parent_txid,
+            vout: 1,
+          },
+          witness.clone(),
+        ),
+        input(
+          OutPoint {
+            txid: parent_txid,
+            vout: 2,
+          },
+          witness,
+        ),
+      ],
+      Runestone {
+        etching: Some(Etching {
+          rune: Some(ETCHED),
+          ..Default::default()
+        }),
+        ..Default::default()
+      },
+    );
+    let block = BlockData::from(Block {
+      header: Header {
+        version: Version::ONE,
+        prev_blockhash: BlockHash::all_zeros(),
+        merkle_root: TxMerkleNode::all_zeros(),
+        time: 1_700_000_000,
+        bits: CompactTarget::from_consensus(0),
+        nonce: 0,
+      },
+      txdata: vec![etch],
+    });
+
+    // Budget of 1 finishes all 3 outputs in a single attempt because vout 1 and 2 hit tx cache.
+    let mut outpoints = HashMap::new();
+    let res = poll_once(prefetch_commitments_step(
+      &lookup,
+      NETWORK,
+      HEIGHT,
+      &block,
+      &mut outpoints,
+      1,
+    ))
+    .unwrap();
+    assert_eq!(res, PrefetchOutcome::Complete(HashMap::from([(0, false)])));
+    assert_eq!(lookup.source.raw_tx_calls.get(), 1);
+    assert_eq!(lookup.source.proof_calls.get(), 1);
   }
 }
