@@ -204,6 +204,7 @@ pub fn set_bitcoin_rpc_url(url: String) -> Result<(), String> {
   let mut config = runes_indexer::index::mem_get_config();
   config.bitcoin_rpc_url = url;
   runes_indexer::index::mem_set_config(config).unwrap();
+  runes_indexer::index::updater::clear_prefetch_progress();
 
   Ok(())
 }

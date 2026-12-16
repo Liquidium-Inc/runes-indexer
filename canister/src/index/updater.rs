@@ -149,10 +149,16 @@ impl Drop for Attempt {
   }
 }
 
+/// Clears cached in-flight commitment prefetch state (e.g. when restarting or changing RPC URL).
+pub fn clear_prefetch_progress() {
+  PREFETCH_PROGRESS.with(|p| *p.borrow_mut() = None);
+}
+
 /// Starts (or restarts) the index loop. There is only ever one loop timer; an attempt
 /// already running carries on and keeps the loop to itself until it ends.
 pub fn update_index(network: BitcoinNetwork, subscribers: Vec<Principal>) -> Result {
   stop_loop();
+  clear_prefetch_progress();
   LOOP_GENERATION.set(LOOP_GENERATION.get() + 1);
   SCHEDULER.with_borrow_mut(|s| s.reset_backoff());
   let id =
@@ -453,17 +459,15 @@ impl CommitProofSource for RpcCommitProofSource {
   }
 }
 
-#[derive(Clone)]
 struct VerifiedCommitTx {
   output_count: usize,
   p2tr_vouts: HashSet<u32>,
   base_size_is_64: bool,
-  block_hash: Option<BlockHash>,
   verified_height: Option<u32>,
 }
 
 impl VerifiedCommitTx {
-  fn from_tx(tx: &Transaction, block_hash: Option<BlockHash>) -> Self {
+  fn from_tx(tx: &Transaction) -> Self {
     let p2tr_vouts = tx
       .output
       .iter()
@@ -480,7 +484,6 @@ impl VerifiedCommitTx {
       output_count: tx.output.len(),
       p2tr_vouts,
       base_size_is_64: tx.base_size() == 64,
-      block_hash,
       verified_height: None,
     }
   }
@@ -558,39 +561,47 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
   }
 
   async fn taproot_output_height(&self, outpoint: OutPoint) -> Result<Option<u32>> {
-    let mut entry = {
+    let cached_tx = {
       let cache = self.cache.borrow();
-      cache.txs.get(&outpoint.txid).cloned()
+      cache.txs.get(&outpoint.txid).map(|entry| {
+        (
+          entry.is_p2tr(outpoint.vout),
+          entry.base_size_is_64,
+          entry.verified_height,
+        )
+      })
     };
 
-    if entry.is_none() {
-      let (raw_tx, block_hash) = self.source.raw_tx_and_block_hash(outpoint.txid).await?;
-      let tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|e| {
-        anyhow!(
-          "failed to deserialize raw commit transaction {}: {}",
-          outpoint.txid,
-          e
-        )
-      })?;
-      let actual_txid = tx.compute_txid();
-      if actual_txid != outpoint.txid {
-        return Err(anyhow!(
-          "RPC returned raw transaction {} for requested txid {}",
-          actual_txid,
-          outpoint.txid
-        ));
+    let (is_p2tr, base_size_is_64, verified_height, fresh_block_hash) = match cached_tx {
+      Some((is_p2tr, base_size_is_64, verified_height)) => {
+        (is_p2tr, base_size_is_64, verified_height, None)
       }
-      let new_entry = VerifiedCommitTx::from_tx(&tx, block_hash);
-      self
-        .cache
-        .borrow_mut()
-        .txs
-        .insert(outpoint.txid, new_entry.clone());
-      entry = Some(new_entry);
-    }
+      None => {
+        let (raw_tx, block_hash) = self.source.raw_tx_and_block_hash(outpoint.txid).await?;
+        let tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|e| {
+          anyhow!(
+            "failed to deserialize raw commit transaction {}: {}",
+            outpoint.txid,
+            e
+          )
+        })?;
+        let actual_txid = tx.compute_txid();
+        if actual_txid != outpoint.txid {
+          return Err(anyhow!(
+            "RPC returned raw transaction {} for requested txid {}",
+            actual_txid,
+            outpoint.txid
+          ));
+        }
+        let new_entry = VerifiedCommitTx::from_tx(&tx);
+        let is_p2tr = new_entry.is_p2tr(outpoint.vout);
+        let base_size_is_64 = new_entry.base_size_is_64;
+        self.cache.borrow_mut().txs.insert(outpoint.txid, new_entry);
+        (is_p2tr, base_size_is_64, None, block_hash)
+      }
+    };
 
-    let entry = entry.unwrap();
-    let is_p2tr = entry.is_p2tr(outpoint.vout).ok_or_else(|| {
+    let is_p2tr = is_p2tr.ok_or_else(|| {
       anyhow!(
         "Transaction {} has no output {}",
         outpoint.txid,
@@ -606,18 +617,26 @@ impl<S: CommitProofSource> CommitLookup for AuthenticatedCommitLookup<S> {
     // leaf/internal-node confusion (CVE-2017-12842). Checked after `is_p2tr()` because a
     // consensus-valid 64-byte transaction can have a non-P2TR output, whereas any P2TR
     // output (34-byte scriptPubKey) forces base_size > 64.
-    if entry.base_size_is_64 {
+    if base_size_is_64 {
       return Err(anyhow!(
         "rejecting 64-byte base-size P2TR commit transaction {}",
         outpoint.txid
       ));
     }
 
-    if let Some(verified_height) = entry.verified_height {
+    if let Some(verified_height) = verified_height {
       return Ok(Some(verified_height));
     }
 
-    let block_hash = entry.block_hash.ok_or_else(|| {
+    // Never reuse an unverified cached `block_hash`: if this tx was already cached without a
+    // verified height (e.g. a non-P2TR vout was inspected first or a prior proof attempt failed),
+    // re-fetch fresh location metadata from RPC.
+    let block_hash = if cached_tx.is_some() {
+      self.source.raw_tx_and_block_hash(outpoint.txid).await?.1
+    } else {
+      fresh_block_hash
+    }
+    .ok_or_else(|| {
       log!(WARNING, "Transaction {} has no block hash", outpoint.txid);
       anyhow!("Transaction {} has no block hash", outpoint.txid)
     })?;
@@ -1857,5 +1876,29 @@ mod tests {
     assert_eq!(res, PrefetchOutcome::Complete(HashMap::from([(0, false)])));
     assert_eq!(lookup.source.raw_tx_calls.get(), 1);
     assert_eq!(lookup.source.proof_calls.get(), 1);
+  }
+
+  #[test]
+  fn transient_missing_or_stale_block_hash_does_not_poison_retry_cache() {
+    let tx = commit_tx(95, vec![p2tr_script()]);
+    let txid = tx.compute_txid();
+    let real_block = block_containing(vec![tx.clone()], 95);
+    let commit_height = HEIGHT - 10;
+
+    // Attempt 1: RPC omits `blockhash` (e.g. lagging node) -> fails cleanly.
+    let mut bad_source = MockProofSource::new();
+    bad_source
+      .raw_txs
+      .insert(txid, (bitcoin::consensus::serialize(&tx), None));
+    let lookup1 = AuthenticatedCommitLookup::new(bad_source, HEIGHT);
+    assert!(poll_once(lookup1.taproot_output_height(OutPoint { txid, vout: 0 })).is_err());
+    let persisted_cache = lookup1.into_cache();
+
+    // Attempt 2: RPC recovers with valid blockhash + proof; reusing the persisted cache succeeds.
+    let mut good_source = MockProofSource::new();
+    good_source.insert_genuine(commit_height, &real_block, &tx);
+    let lookup2 = AuthenticatedCommitLookup::with_cache(good_source, HEIGHT, persisted_cache);
+    let height = poll_once(lookup2.taproot_output_height(OutPoint { txid, vout: 0 })).unwrap();
+    assert_eq!(height, Some(commit_height));
   }
 }
