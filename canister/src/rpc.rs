@@ -53,13 +53,13 @@ const MAX_RESPONSE_BYTES: u64 = 1_999_000;
 const RESPONSE_OVERHEAD_BYTES: u64 = 999;
 // Raw `getblock` (verbosity 0) hex is at most ~8 MB for a 4 MWU Bitcoin block.
 const MAX_BLOCK_RPC_RESPONSE_BYTES: u64 = 10_000_000;
-// Verbose `getrawtransaction` hex-encodes witness bytes twice (`hex` and `vin[].txinwitness`)
-// and expands many-output txs into JSON, reaching ~17-22 MB for worst-case 4 MWU txs.
-const MAX_RAW_TX_RPC_RESPONSE_BYTES: u64 = 24_000_000;
+// Verbose `getrawtransaction` expands 1-byte opcodes like `OP_CHECKSEQUENCEVERIFY` ~29x
+// across `scriptPubKey.asm`, `hex`, and `desc` (up to ~29 MB for a 4 MWU tx).
+const MAX_RAW_TX_RPC_RESPONSE_BYTES: u64 = 36_000_000;
 const MAX_HEADER_RPC_RESPONSE_BYTES: u64 = 4_096;
 const MAX_HASH_RPC_RESPONSE_BYTES: u64 = 1_024;
 const MAX_BLOCK_RPC_REQUESTS: usize = 12;
-const MAX_RAW_TX_RPC_REQUESTS: usize = 20;
+const MAX_RAW_TX_RPC_REQUESTS: usize = 24;
 const MAX_HEADER_RPC_REQUESTS: usize = 4;
 const MAX_HASH_RPC_REQUESTS: usize = 2;
 
