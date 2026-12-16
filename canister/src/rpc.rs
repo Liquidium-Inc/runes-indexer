@@ -51,11 +51,15 @@ struct ErrorMsg {
 
 const MAX_RESPONSE_BYTES: u64 = 1_999_000;
 const RESPONSE_OVERHEAD_BYTES: u64 = 999;
+// Raw `getblock` (verbosity 0) hex is at most ~8 MB for a 4 MWU Bitcoin block.
 const MAX_BLOCK_RPC_RESPONSE_BYTES: u64 = 10_000_000;
-const MAX_RAW_TX_RPC_RESPONSE_BYTES: u64 = 10_000_000;
+// Verbose `getrawtransaction` hex-encodes witness bytes twice (`hex` and `vin[].txinwitness`)
+// and expands many-output txs into JSON, reaching ~17-22 MB for worst-case 4 MWU txs.
+const MAX_RAW_TX_RPC_RESPONSE_BYTES: u64 = 24_000_000;
 const MAX_HEADER_RPC_RESPONSE_BYTES: u64 = 4_096;
 const MAX_HASH_RPC_RESPONSE_BYTES: u64 = 1_024;
-const MAX_LARGE_RPC_REQUESTS: usize = 12;
+const MAX_BLOCK_RPC_REQUESTS: usize = 12;
+const MAX_RAW_TX_RPC_REQUESTS: usize = 20;
 const MAX_HEADER_RPC_REQUESTS: usize = 4;
 const MAX_HASH_RPC_REQUESTS: usize = 2;
 
@@ -355,6 +359,18 @@ where
     }
 
     if response.status != 206u32 {
+      if buf.is_empty() && response.body.len() as u64 <= budget.max_total_bytes {
+        if let Ok(reply) = serde_json::from_slice::<Reply<serde_json::Value>>(&response.body) {
+          if let Some(err) = reply.error {
+            return Err(anyhow!(
+              "rpc {} returned HTTP status {}: {}",
+              endpoint,
+              response.status,
+              err.message
+            ));
+          }
+        }
+      }
       return Err(anyhow!(
         "rpc {} returned unexpected HTTP status {}",
         endpoint,
@@ -488,7 +504,7 @@ async fn inner_get_block(
   let budget = RpcBudget::new(
     max_response_bytes,
     MAX_BLOCK_RPC_RESPONSE_BYTES,
-    MAX_LARGE_RPC_REQUESTS,
+    MAX_BLOCK_RPC_REQUESTS,
     subnet_nodes,
   );
   let hex: String = make_rpc(url, "getblock", args.to_vec(), budget, subnet_nodes).await?;
@@ -530,7 +546,7 @@ async fn inner_get_raw_transaction_info(
   let budget = RpcBudget::new(
     max_response_bytes,
     MAX_RAW_TX_RPC_RESPONSE_BYTES,
-    MAX_LARGE_RPC_REQUESTS,
+    MAX_RAW_TX_RPC_REQUESTS,
     subnet_nodes,
   );
   let res: GetRawTransactionResult = make_rpc(
@@ -756,7 +772,7 @@ mod tests {
     let budget = RpcBudget::new(
       4_096,
       MAX_RAW_TX_RPC_RESPONSE_BYTES,
-      MAX_LARGE_RPC_REQUESTS,
+      MAX_RAW_TX_RPC_REQUESTS,
       13,
     );
 
@@ -785,7 +801,7 @@ mod tests {
     let budget = RpcBudget::new(
       4_096,
       MAX_RAW_TX_RPC_RESPONSE_BYTES,
-      MAX_LARGE_RPC_REQUESTS,
+      MAX_RAW_TX_RPC_REQUESTS,
       13,
     );
 
@@ -877,6 +893,30 @@ mod tests {
     ))
     .unwrap_err();
     assert!(err.to_string().contains("unexpected HTTP status"), "{err}");
+
+    // HTTP 500 with a JSON-RPC error body preserves the error message and fails immediately.
+    let err = poll_once(make_rpc_with_transport::<String, _, _>(
+      "https://rpc.example",
+      "getrawtransaction",
+      serde_json::json!([]),
+      budget,
+      13,
+      Principal::anonymous(),
+      |_args, _cycles| async {
+        Ok(http_response(
+          500,
+          None,
+          br#"{"id":"btc0","result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"}}"#.to_vec(),
+        ))
+      },
+    ))
+    .unwrap_err();
+    assert!(
+      err
+        .to_string()
+        .contains("No such mempool or blockchain transaction"),
+      "{err}"
+    );
 
     // HTTP 200 following a 206 partial chunk must be rejected.
     let mut responses = VecDeque::from([
