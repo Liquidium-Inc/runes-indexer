@@ -1,13 +1,14 @@
 use super::Result;
 use crate::logs::{DEBUG, ERROR};
 use anyhow::anyhow;
-use bitcoin::{consensus::encode, Block};
-use bitcoin::{BlockHash, Txid};
+use bitcoin::block::Header;
+use bitcoin::{consensus::encode, Block, BlockHash, MerkleBlock, Txid};
 use bitcoincore_rpc_json::{GetBlockHeaderResult, GetRawTransactionResult};
 use ic_canister_log::log;
 use ic_cdk::api::management_canister::http_request::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 lazy_static::lazy_static! {
   static ref ESSENTIAL_HEADERS: std::collections::HashSet<String> = {
@@ -250,6 +251,64 @@ async fn inner_get_block(
   Ok(encode::deserialize_hex(&hex)?)
 }
 
+const WITNESS_COMMITMENT_MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+
+fn has_coinbase_witness_commitment(block: &Block) -> bool {
+  let Some(coinbase) = block.txdata.first() else {
+    return false;
+  };
+  coinbase.is_coinbase()
+    && coinbase.output.iter().any(|o| {
+      o.script_pubkey.len() >= 38 && o.script_pubkey.as_bytes()[0..6] == WITNESS_COMMITMENT_MAGIC
+    })
+}
+
+fn check_witness_commitment_strict(block: &Block) -> bool {
+  // `bitcoin::Block::check_witness_commitment` short-circuits to `true` when every input
+  // witness in the block is empty. If the coinbase commits to a SegWit witness root, an RPC
+  // stripping all witnesses must still be rejected.
+  if has_coinbase_witness_commitment(block)
+    && block.txdata[0]
+      .input
+      .first()
+      .map_or(true, |i| i.witness.is_empty())
+  {
+    return false;
+  }
+  block.check_witness_commitment()
+}
+
+pub(crate) fn validate_block(
+  block: Block,
+  expected_hash: BlockHash,
+) -> Result<crate::index::updater::BlockData> {
+  if block.block_hash() != expected_hash {
+    return Err(anyhow!("wrong block hash: {}", expected_hash));
+  }
+
+  if !block.check_merkle_root() {
+    return Err(anyhow!("wrong block merkle root: {}", expected_hash));
+  }
+
+  if !check_witness_commitment_strict(&block) {
+    return Err(anyhow!("wrong block witness commitment: {}", expected_hash));
+  }
+
+  let block_data = crate::index::updater::BlockData::from(block);
+  let mut seen_txids = HashSet::with_capacity(block_data.txdata.len());
+  for (_, txid) in &block_data.txdata {
+    if !seen_txids.insert(*txid) {
+      return Err(anyhow!(
+        "duplicate transaction {} in block {}",
+        txid,
+        expected_hash
+      ));
+    }
+  }
+
+  Ok(block_data)
+}
+
 pub(crate) async fn get_block(hash: BlockHash) -> Result<crate::index::updater::BlockData> {
   let config = crate::index::mem_get_config();
   let block = inner_get_block(
@@ -260,14 +319,7 @@ pub(crate) async fn get_block(hash: BlockHash) -> Result<crate::index::updater::
   )
   .await?;
 
-  if block.block_hash() != hash {
-    return Err(anyhow!("wrong block hash: {}", hash.to_string()));
-  }
-
-  block
-    .check_merkle_root()
-    .then(|| crate::index::updater::BlockData::from(block))
-    .ok_or(anyhow!("wrong block merkle root: {}", hash.to_string()))
+  validate_block(block, hash)
 }
 
 async fn inner_get_raw_transaction_info(
@@ -341,6 +393,66 @@ pub(crate) async fn get_block_header_info(
   .await
 }
 
+async fn inner_get_block_header_raw(
+  url: &str,
+  max_response_bytes: u64,
+  subnet_nodes: u64,
+  hash: &BlockHash,
+) -> Result<Header> {
+  let args = [into_json(hash)?, false.into()];
+  let hex: String = make_rpc(
+    url,
+    "getblockheader",
+    args.to_vec(),
+    max_response_bytes,
+    subnet_nodes,
+  )
+  .await?;
+  Ok(encode::deserialize_hex(&hex)?)
+}
+
+pub(crate) async fn get_block_header_raw(hash: &BlockHash) -> Result<Header> {
+  let config = crate::index::mem_get_config();
+  inner_get_block_header_raw(
+    &config.bitcoin_rpc_url,
+    512,
+    config.get_subnet_nodes(),
+    hash,
+  )
+  .await
+}
+
+async fn inner_get_tx_out_proof(
+  url: &str,
+  max_response_bytes: u64,
+  subnet_nodes: u64,
+  txid: &Txid,
+  block_hash: &BlockHash,
+) -> Result<MerkleBlock> {
+  let args = [into_json([txid])?, into_json(block_hash)?];
+  let hex: String = make_rpc(
+    url,
+    "gettxoutproof",
+    args.to_vec(),
+    max_response_bytes,
+    subnet_nodes,
+  )
+  .await?;
+  Ok(encode::deserialize_hex(&hex)?)
+}
+
+pub(crate) async fn get_tx_out_proof(txid: &Txid, block_hash: &BlockHash) -> Result<MerkleBlock> {
+  let config = crate::index::mem_get_config();
+  inner_get_tx_out_proof(
+    &config.bitcoin_rpc_url,
+    4_096,
+    config.get_subnet_nodes(),
+    txid,
+    block_hash,
+  )
+  .await
+}
+
 async fn inner_get_block_hash(
   url: &str,
   max_response_bytes: u64,
@@ -386,5 +498,173 @@ where
   match opt {
     Some(val) => Ok(into_json(val)?),
     None => Ok(serde_json::Value::Null),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use bitcoin::{
+    absolute::LockTime, block::Version, hashes::Hash, opcodes, script::Builder, transaction,
+    Amount, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut,
+    Witness,
+  };
+
+  fn coinbase_tx(
+    witness_commitment: Option<[u8; 32]>,
+    witness_reserved: Option<[u8; 32]>,
+  ) -> Transaction {
+    let mut outputs = vec![TxOut {
+      value: Amount::from_sat(312_500_000),
+      script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()),
+    }];
+    if let Some(commitment) = witness_commitment {
+      let mut script = Vec::with_capacity(38);
+      script.extend_from_slice(&WITNESS_COMMITMENT_MAGIC);
+      script.extend_from_slice(&commitment);
+      outputs.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(script),
+      });
+    }
+    let witness = match witness_reserved {
+      Some(reserved) => Witness::from_slice(&[reserved.as_slice()]),
+      None => Witness::new(),
+    };
+    Transaction {
+      version: transaction::Version::TWO,
+      lock_time: LockTime::ZERO,
+      input: vec![TxIn {
+        previous_output: OutPoint::null(),
+        script_sig: ScriptBuf::from_bytes(vec![0x03, 0x01, 0x02, 0x03]),
+        sequence: Sequence::MAX,
+        witness,
+      }],
+      output: outputs,
+    }
+  }
+
+  fn segwit_tx(seed: u8, witness: Witness) -> Transaction {
+    Transaction {
+      version: transaction::Version::TWO,
+      lock_time: LockTime::ZERO,
+      input: vec![TxIn {
+        previous_output: OutPoint {
+          txid: Txid::from_byte_array([seed; 32]),
+          vout: 0,
+        },
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::MAX,
+        witness,
+      }],
+      output: vec![TxOut {
+        value: Amount::from_sat(546),
+        script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros()),
+      }],
+    }
+  }
+
+  fn build_segwit_block(txs: Vec<Transaction>) -> Block {
+    let reserved = [0u8; 32];
+    let mut txdata = Vec::with_capacity(txs.len() + 1);
+    txdata.push(coinbase_tx(Some([0u8; 32]), Some(reserved)));
+    txdata.extend(txs);
+
+    let mut block = Block {
+      header: Header {
+        version: Version::ONE,
+        prev_blockhash: BlockHash::all_zeros(),
+        merkle_root: TxMerkleNode::all_zeros(),
+        time: 1_700_000_000,
+        bits: CompactTarget::from_consensus(0),
+        nonce: 0,
+      },
+      txdata,
+    };
+
+    let witness_root = block.witness_root().unwrap();
+    let commitment = Block::compute_witness_commitment(&witness_root, &reserved);
+    block.txdata[0] = coinbase_tx(Some(commitment.to_byte_array()), Some(reserved));
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    block
+  }
+
+  #[test]
+  fn accepts_valid_segwit_block_and_rejects_forged_witness_with_same_txids() {
+    let original_script = Builder::new()
+      .push_slice(b"original-commitment")
+      .push_opcode(opcodes::all::OP_DROP)
+      .into_script();
+    let forged_script = Builder::new()
+      .push_slice(b"forged-rune-commit!")
+      .push_opcode(opcodes::all::OP_DROP)
+      .into_script();
+
+    let genuine = build_segwit_block(vec![segwit_tx(
+      7,
+      Witness::from_slice(&[original_script.as_bytes(), &[0xc0; 33]]),
+    )]);
+    let expected_hash = genuine.block_hash();
+
+    assert!(validate_block(genuine.clone(), expected_hash).is_ok());
+
+    // Substitute only the witness while preserving header hash and all txids.
+    let mut forged = genuine.clone();
+    forged.txdata[1].input[0].witness =
+      Witness::from_slice(&[forged_script.as_bytes(), &[0xc0; 33]]);
+    assert_eq!(forged.block_hash(), expected_hash);
+    assert!(forged.check_merkle_root());
+
+    let err = validate_block(forged, expected_hash).err().unwrap();
+    assert!(err.to_string().contains("witness commitment"), "{err}");
+  }
+
+  #[test]
+  fn rejects_witness_stripped_segwit_block() {
+    let genuine = build_segwit_block(vec![segwit_tx(
+      9,
+      Witness::from_slice(&[&[0x01u8, 0x02][..], &[0xc0; 33][..]]),
+    )]);
+    let expected_hash = genuine.block_hash();
+
+    let mut stripped = genuine.clone();
+    for tx in &mut stripped.txdata {
+      for input in &mut tx.input {
+        input.witness = Witness::new();
+      }
+    }
+    assert_eq!(stripped.block_hash(), expected_hash);
+    assert!(stripped.check_merkle_root());
+
+    let err = validate_block(stripped, expected_hash).err().unwrap();
+    assert!(err.to_string().contains("witness commitment"), "{err}");
+  }
+
+  #[test]
+  fn accepts_legacy_block_without_witnesses_and_rejects_injected_witness() {
+    let mut block = Block {
+      header: Header {
+        version: Version::ONE,
+        prev_blockhash: BlockHash::all_zeros(),
+        merkle_root: TxMerkleNode::all_zeros(),
+        time: 1_700_000_000,
+        bits: CompactTarget::from_consensus(0),
+        nonce: 0,
+      },
+      txdata: vec![coinbase_tx(None, None), segwit_tx(3, Witness::new())],
+    };
+    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    let expected_hash = block.block_hash();
+
+    assert!(validate_block(block.clone(), expected_hash).is_ok());
+
+    // Injecting a witness into a block without a coinbase witness commitment must fail.
+    let mut injected = block;
+    injected.txdata[1].input[0].witness = Witness::from_slice(&[&b"forged"[..], &[0xc0; 33][..]]);
+    assert_eq!(injected.block_hash(), expected_hash);
+    assert!(injected.check_merkle_root());
+
+    let err = validate_block(injected, expected_hash).err().unwrap();
+    assert!(err.to_string().contains("witness commitment"), "{err}");
   }
 }
